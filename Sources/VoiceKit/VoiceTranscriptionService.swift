@@ -6,7 +6,10 @@
 //
 
 import Foundation
+import os.log
 import WhisperKit
+
+private let logger = Logger(subsystem: "com.voicekit", category: "transcription")
 
 // MARK: - Errors
 
@@ -108,12 +111,37 @@ public class VoiceTranscriptionService: ObservableObject {
     /// - Parameter model: The model to load. Defaults to `.base` (recommended for medical terminology).
     /// - Throws: Error if model loading fails.
     public func loadModel(_ model: WhisperModel = .recommended) async throws {
+        logger.info("🔄 Loading model: \(model.rawValue)")
+        print("[VoiceKit] 🔄 Loading model: \(model.rawValue)")
+
+        // Check if model might be cached
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        print("[VoiceKit] 📂 Cache directory: \(cacheDir?.path ?? "unknown")")
+
+        let loadStart = Date()
+
         isLoading = true
         defer { isLoading = false }
 
+        // WhisperKit handles download/caching internally
         whisperKit = try await WhisperKit(WhisperKitConfig(model: model.rawValue))
         currentModel = model
         isModelLoaded = true
+
+        let loadDuration = Date().timeIntervalSince(loadStart)
+
+        // Categorize the load time
+        let loadType: String
+        if loadDuration < 5 {
+            loadType = "from cache"
+        } else if loadDuration < 15 {
+            loadType = "CoreML compilation"
+        } else {
+            loadType = "download + compilation"
+        }
+
+        logger.info("✅ Model loaded in \(String(format: "%.2f", loadDuration))s (\(loadType))")
+        print("[VoiceKit] ✅ Model loaded in \(String(format: "%.2f", loadDuration))s (\(loadType))")
     }
 
     /// Unloads the current model to free memory.
@@ -132,19 +160,46 @@ public class VoiceTranscriptionService: ObservableObject {
     /// - Throws: `VoiceTranscriptionError` if transcription fails.
     public func transcribe(audioURL: URL) async throws -> TranscriptionResult {
         guard let whisperKit, let model = currentModel else {
+            logger.error("❌ Transcription failed: model not loaded")
+            print("[VoiceKit] ❌ Transcription failed: model not loaded")
             throw VoiceTranscriptionError.modelNotLoaded
         }
 
+        logger.info("🎤 Starting transcription for: \(audioURL.lastPathComponent)")
+        print("[VoiceKit] 🎤 Starting transcription for: \(audioURL.lastPathComponent)")
+
+        // Check file exists and get size
+        let fileManager = FileManager.default
+        if let attrs = try? fileManager.attributesOfItem(atPath: audioURL.path),
+           let fileSize = attrs[.size] as? Int64 {
+            logger.info("📁 Audio file size: \(fileSize) bytes")
+            print("[VoiceKit] 📁 Audio file size: \(fileSize) bytes")
+        }
+
         let startTime = Date()
+        logger.info("⏱️ WhisperKit transcribe() starting...")
+        print("[VoiceKit] ⏱️ WhisperKit transcribe() starting...")
+
         let results = try await whisperKit.transcribe(audioPath: audioURL.path)
-        let duration = Date().timeIntervalSince(startTime)
+
+        let transcribeDuration = Date().timeIntervalSince(startTime)
+        logger.info("⏱️ WhisperKit transcribe() completed in \(String(format: "%.2f", transcribeDuration))s")
+        print("[VoiceKit] ⏱️ WhisperKit transcribe() completed in \(String(format: "%.2f", transcribeDuration))s")
 
         let text = results.map { $0.text }.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        logger.info("📝 Transcription result: \(text.prefix(100))...")
+        logger.info("📊 Result segments: \(results.count)")
+        print("[VoiceKit] 📝 Result: \(text.prefix(50))... (\(results.count) segments)")
 
         guard !text.isEmpty else {
+            logger.error("❌ Transcription returned empty text")
+            print("[VoiceKit] ❌ Transcription returned empty text")
             throw VoiceTranscriptionError.transcriptionFailed("No transcription result")
         }
 
-        return TranscriptionResult(text: text, duration: duration, model: model)
+        logger.info("✅ Transcription complete: \(text.count) characters in \(String(format: "%.2f", transcribeDuration))s")
+        print("[VoiceKit] ✅ Transcription complete: \(text.count) chars in \(String(format: "%.2f", transcribeDuration))s")
+
+        return TranscriptionResult(text: text, duration: transcribeDuration, model: model)
     }
 }
